@@ -1,0 +1,1285 @@
+#!/usr/bin/env bash
+# Tearch — terminal-native web search and browsing engine
+# Written and developed by Rose Development Technology Studio
+# SPDX-License-Identifier: MIT
+
+TEARCH_VERSION="1.0.1"
+
+# ------------------------------------------------------------------------------
+# Paths (respect XDG; installer may symlink from ~/.local/bin)
+# ------------------------------------------------------------------------------
+TEARCH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tearch"
+TEARCH_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tearch"
+TEARCH_CONFIG="${TEARCH_CONFIG_DIR}/config"
+TEARCH_HISTORY="${TEARCH_DATA_DIR}/history.tsv"
+TEARCH_BOOKMARKS="${TEARCH_DATA_DIR}/bookmarks.tsv"
+TEARCH_DOWNLOAD_DIR="${TEARCH_DATA_DIR}/downloads"
+
+# ------------------------------------------------------------------------------
+# Defaults (overridden by config)
+# ------------------------------------------------------------------------------
+SEARCH_PROVIDER="duckduckgo"
+USER_AGENT="Mozilla/5.0 Tearch Terminal Search"
+RESULTS_LIMIT=10
+DEFAULT_READER="lynx"
+USE_FZF=true
+COLOR=true
+OPEN_BROWSER_CMD="xdg-open"
+
+# ------------------------------------------------------------------------------
+# Runtime state
+# ------------------------------------------------------------------------------
+HAVE_CURL=false HAVE_JQ=false HAVE_FZF=false HAVE_LYNX=false HAVE_W3M=false
+HAVE_WGET=false HAVE_LESS=false HAVE_XDG_OPEN=false HAVE_WL_COPY=false
+HAVE_XCLIP=false HAVE_XSEL=false HAVE_PBCOPY=false HAVE_PANDOC=false
+
+TEARCH_TMPDIR=""
+TEARCH_CLEANUP_FILES=()
+
+# Browse stack: parallel arrays
+declare -a BROWSE_URL_STACK=()
+declare -a BROWSE_TITLE_STACK=()
+BROWSE_STACK_IDX=-1
+
+# ------------------------------------------------------------------------------
+# Safe cleanup
+# ------------------------------------------------------------------------------
+tearch_cleanup() {
+  local f
+  for f in "${TEARCH_CLEANUP_FILES[@]}"; do
+    [[ -n "$f" && -f "$f" ]] && rm -f -- "$f" 2>/dev/null || true
+  done
+  [[ -n "$TEARCH_TMPDIR" && -d "$TEARCH_TMPDIR" ]] && rm -rf -- "$TEARCH_TMPDIR" 2>/dev/null || true
+}
+
+trap 'printf "\n"; tearch_cleanup; exit 130' INT
+trap 'tearch_cleanup' EXIT
+
+tearch_mktemp() {
+  local base="$1"
+  local out
+  if [[ -z "$TEARCH_TMPDIR" ]]; then
+    TEARCH_TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/tearch.XXXXXX")"
+  fi
+  out="$(mktemp "${TEARCH_TMPDIR}/${base}.XXXXXX")"
+  TEARCH_CLEANUP_FILES+=("$out")
+  printf '%s' "$out"
+}
+
+# ------------------------------------------------------------------------------
+# Colors (disable via config COLOR=false)
+# ------------------------------------------------------------------------------
+C_RESET=""
+C_BOLD=""
+C_DIM=""
+C_RED=""
+C_GREEN=""
+C_YELLOW=""
+C_BLUE=""
+C_MAGENTA=""
+C_CYAN=""
+C_WHITE=""
+
+tearch_init_colors() {
+  if [[ "${COLOR:-true}" == "true" ]] && [[ -t 1 ]]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_RED=$'\033[31m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_BLUE=$'\033[34m'
+    C_MAGENTA=$'\033[35m'
+    C_CYAN=$'\033[36m'
+    C_WHITE=$'\033[97m'
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# Config & dirs
+# ------------------------------------------------------------------------------
+ensure_data_dirs() {
+  mkdir -p -- "$TEARCH_CONFIG_DIR" "$TEARCH_DATA_DIR" "$TEARCH_DOWNLOAD_DIR" 2>/dev/null || true
+  [[ -f "$TEARCH_HISTORY" ]] || { printf '# timestamp\tquery\turl\ttitle\n' >"$TEARCH_HISTORY" || true; }
+  [[ -f "$TEARCH_BOOKMARKS" ]] || { printf '# timestamp\turl\ttitle\n' >"$TEARCH_BOOKMARKS" || true; }
+}
+
+write_default_config() {
+  [[ -f "$TEARCH_CONFIG" ]] && return 0
+  mkdir -p -- "$TEARCH_CONFIG_DIR" 2>/dev/null || true
+  cat >"$TEARCH_CONFIG" <<'CFG'
+# Tearch configuration — shell KEY=value format (edit freely)
+# Written and developed by Rose Development Technology Studio
+
+SEARCH_PROVIDER="duckduckgo"
+USER_AGENT="Mozilla/5.0 Tearch Terminal Search"
+RESULTS_LIMIT=10
+DOWNLOAD_DIR="$HOME/.local/share/tearch/downloads"
+DEFAULT_READER="lynx"
+USE_FZF=true
+COLOR=true
+# Linux: xdg-open | macOS often: open
+OPEN_BROWSER_CMD="xdg-open"
+CFG
+  # Expand DOWNLOAD_DIR default in file for readability
+  sed -i.bak "s|^DOWNLOAD_DIR=.*|DOWNLOAD_DIR=\"$TEARCH_DOWNLOAD_DIR\"|" "$TEARCH_CONFIG" 2>/dev/null || \
+    sed -i '' "s|^DOWNLOAD_DIR=.*|DOWNLOAD_DIR=\"$TEARCH_DOWNLOAD_DIR\"|" "$TEARCH_CONFIG" 2>/dev/null || true
+  rm -f "${TEARCH_CONFIG}.bak" 2>/dev/null || true
+}
+
+load_config() {
+  write_default_config
+  [[ ! -f "$TEARCH_CONFIG" ]] && return 0
+  # Parse only known keys — avoid arbitrary eval
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line// /}" ]] && continue
+    [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    val="${val%\"}"
+    val="${val#\"}"
+    val="${val%\'}"
+    val="${val#\'}"
+    case "$key" in
+      SEARCH_PROVIDER) SEARCH_PROVIDER="$val" ;;
+      USER_AGENT) USER_AGENT="$val" ;;
+      RESULTS_LIMIT)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then RESULTS_LIMIT="$val"; fi
+        ;;
+      DOWNLOAD_DIR) TEARCH_DOWNLOAD_DIR="$val" ;;
+      DEFAULT_READER) DEFAULT_READER="$val" ;;
+      USE_FZF)
+        [[ "$val" == "true" || "$val" == "1" ]] && USE_FZF=true || USE_FZF=false
+        ;;
+      COLOR)
+        [[ "$val" == "true" || "$val" == "1" ]] && COLOR=true || COLOR=false
+        ;;
+      OPEN_BROWSER_CMD) OPEN_BROWSER_CMD="$val" ;;
+    esac
+  done <"$TEARCH_CONFIG"
+}
+
+detect_tools() {
+  command -v curl &>/dev/null && HAVE_CURL=true || HAVE_CURL=false
+  command -v jq &>/dev/null && HAVE_JQ=true || HAVE_JQ=false
+  command -v fzf &>/dev/null && HAVE_FZF=true || HAVE_FZF=false
+  command -v lynx &>/dev/null && HAVE_LYNX=true || HAVE_LYNX=false
+  command -v w3m &>/dev/null && HAVE_W3M=true || HAVE_W3M=false
+  command -v wget &>/dev/null && HAVE_WGET=true || HAVE_WGET=false
+  command -v less &>/dev/null && HAVE_LESS=true || HAVE_LESS=false
+  command -v pandoc &>/dev/null && HAVE_PANDOC=true || HAVE_PANDOC=false
+  command -v xdg-open &>/dev/null && HAVE_XDG_OPEN=true || HAVE_XDG_OPEN=false
+  command -v wl-copy &>/dev/null && HAVE_WL_COPY=true || HAVE_WL_COPY=false
+  command -v xclip &>/dev/null && HAVE_XCLIP=true || HAVE_XCLIP=false
+  command -v xsel &>/dev/null && HAVE_XSEL=true || HAVE_XSEL=false
+  command -v pbcopy &>/dev/null && HAVE_PBCOPY=true || HAVE_PBCOPY=false
+
+  # macOS: prefer `open` when xdg-open missing or config still says xdg-open
+  if [[ "$(uname -s 2>/dev/null)" == "Darwin" ]] && command -v open &>/dev/null; then
+    HAVE_XDG_OPEN=true
+    if [[ "$OPEN_BROWSER_CMD" == "xdg-open" ]] || ! command -v xdg-open &>/dev/null; then
+      OPEN_BROWSER_CMD="open"
+    fi
+  fi
+
+  # If USE_FZF but fzf missing, degrade
+  $HAVE_FZF || USE_FZF=false
+}
+
+# ------------------------------------------------------------------------------
+# UI helpers
+# ------------------------------------------------------------------------------
+term_width() {
+  local w
+  w=$(stty size 2>/dev/null | awk '{print $2}')
+  [[ -z "$w" || "$w" -lt 40 ]] && echo 72 || echo "$w"
+}
+
+hr() {
+  local ch="${1:--}"
+  local w
+  w=$(term_width)
+  printf '%*s\n' "$w" '' | tr ' ' "$ch"
+}
+
+box_top() {
+  printf '%s%s%s\n' "$C_CYAN" "╭$(hr - | tr -d '\n' | head -c "$(($(term_width)-2))" | tr '\n' '-' | sed 's/./─/g')╮" "$C_RESET" 2>/dev/null || printf '%s\n' "┌$(printf '%*s' "$(($(term_width)-2))" '' | tr ' ' '-')┐"
+}
+
+# Simpler border using ASCII for maximum compatibility
+banner_line() {
+  local w
+  w=$(term_width)
+  printf '%*s\n' "$w" '' | tr ' ' '─'
+}
+
+draw_banner() {
+  tearch_init_colors
+  local w
+  w=$(term_width)
+  # Spelled-out name — block fonts are easy to misread as "TEAROH" etc.
+  printf '\n'
+  printf '%s' "$C_BOLD$C_CYAN"
+  printf '╭'
+  local i
+  for ((i=0; i<w-2 && i<78; i++)); do printf '─'; done
+  printf '╮%s\n' "$C_RESET"
+  printf '%s║  %sTEARCH%s  ·  Terminal-native web search  ·  v%s  ║%s\n' \
+    "$C_BOLD$C_CYAN" "$C_WHITE" "$C_BOLD$C_CYAN" "$TEARCH_VERSION" "$C_RESET"
+  printf '%s' "$C_DIM"
+  printf '╰'
+  for ((i=0; i<w-2 && i<78; i++)); do printf '─'; done
+  printf '╯%s\n' "$C_RESET"
+  printf '%s%s%s\n' "$C_DIM" '  / search · h history · ? help · q quit' "$C_RESET"
+  printf '%s%s%s\n\n' "$C_DIM" '  Written and developed by Rose Development Technology Studio' "$C_RESET"
+}
+
+shortcuts_bar() {
+  tearch_init_colors
+  printf '%s%s%s\n' "$C_DIM" "[Enter] pick · [/] search · [o] reader · [O] browser · [d] dl · [c] copy · [s] save · [b/Esc] back · [q] quit" "$C_RESET"
+}
+
+tearch_clear_screen() {
+  if command -v clear &>/dev/null && [[ -t 1 ]]; then
+    clear
+  else
+    printf '\033[2J\033[H'
+  fi
+}
+
+loading_msg() {
+  tearch_init_colors
+  # stderr so stdout stays clean for $(command) captures (paths, etc.)
+  printf '\r%s%s%s\r' "$C_YELLOW" "${1:-Working…}" "$C_RESET" >&2
+}
+
+clear_loading() {
+  printf '\r%*s\r' "$(term_width)" '' >&2
+}
+
+status_ok() {
+  tearch_init_colors
+  printf '%s✓ %s%s\n' "$C_GREEN" "$1" "$C_RESET" >&2
+}
+
+status_warn() {
+  tearch_init_colors
+  printf '%s! %s%s\n' "$C_YELLOW" "$1" "$C_RESET" >&2
+}
+
+status_err() {
+  tearch_init_colors
+  printf '%s✗ %s%s\n' "$C_RED" "$1" "$C_RESET" >&2
+}
+
+# ------------------------------------------------------------------------------
+# URL helpers
+# ------------------------------------------------------------------------------
+url_encode() {
+  local s="$1"
+  if $HAVE_JQ; then
+    jq -rn --arg q "$s" '$q|@uri'
+    return 0
+  fi
+  # Minimal fallback — caller should prefer curl --data-urlencode when possible
+  printf '%s' "$s" | sed 's/+/%2B/g;s/ /%20/g'
+}
+
+url_decode() {
+  local s="$1"
+  local out="" i c hex
+  local len=${#s}
+  for ((i=0; i<len; i++)); do
+    c=${s:i:1}
+    if [[ "$c" == "%" && i+2 -lt len ]]; then
+      hex=${s:i+1:2}
+      if [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ ]]; then
+        printf -v c '\\x'"$hex"
+        out+=$(printf '%b' "$c")
+        ((i+=2))
+        continue
+      fi
+    fi
+    out+=$c
+  done
+  printf '%s' "$out"
+}
+
+is_http_url() {
+  [[ "$1" =~ ^https?:// ]] || return 1
+  return 0
+}
+
+normalize_result_url() {
+  local raw="$1"
+  local out="$raw"
+  if [[ "$raw" == *uddg=* ]]; then
+    local q="${raw#*uddg=}"
+    q="${q%%&*}"
+    out="$(url_decode "$q")"
+  fi
+  if [[ "$out" =~ ^// ]]; then
+    out="https:${out}"
+  fi
+  printf '%s' "$out"
+}
+
+# ------------------------------------------------------------------------------
+# Clipboard
+# ------------------------------------------------------------------------------
+clipboard_copy() {
+  local text="$1"
+  if $HAVE_WL_COPY; then
+    printf '%s' "$text" | wl-copy 2>/dev/null && return 0
+  fi
+  if $HAVE_XCLIP; then
+    printf '%s' "$text" | xclip -selection clipboard 2>/dev/null && return 0
+  fi
+  if $HAVE_XSEL; then
+    printf '%s' "$text" | xsel --clipboard --input 2>/dev/null && return 0
+  fi
+  if $HAVE_PBCOPY; then
+    printf '%s' "$text" | pbcopy 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+# ------------------------------------------------------------------------------
+# History & bookmarks (TSV)
+# ------------------------------------------------------------------------------
+append_history() {
+  local query="$1" url="$2" title="$3"
+  local ts
+  ts="$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')"
+  printf '%s\t%s\t%s\t%s\n' "$ts" "$query" "$url" "$title" >>"$TEARCH_HISTORY"
+}
+
+append_visit() {
+  append_history "[visit]" "$1" "${2:-}"
+}
+
+append_bookmark() {
+  local url="$1" title="$2"
+  local ts
+  ts="$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')"
+  printf '%s\t%s\t%s\n' "$ts" "$url" "$title" >>"$TEARCH_BOOKMARKS"
+}
+
+list_bookmarks_ui() {
+  tearch_init_colors
+  draw_banner
+  printf '%sBookmarks%s\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
+  local -a rows=()
+  local line n=0
+  while IFS= read -r line; do
+    [[ "$line" =~ ^# ]] && continue
+    [[ -z "$line" ]] && continue
+    rows+=("$line")
+    ((n++))
+    local ts url title
+    IFS=$'\t' read -r ts url title <<<"$line"
+    printf '%s%3d.%s %s%s\n' "$C_GREEN" "$n" "$C_RESET" "$C_BOLD${title:-$url}$C_RESET"
+    printf '    %s%s%s\n' "$C_DIM" "$url" "$C_RESET"
+  done <"$TEARCH_BOOKMARKS"
+  [[ "$n" -eq 0 ]] && { status_warn "No bookmarks yet."; printf '\n%sPress Enter…%s ' "$C_DIM" "$C_RESET"; read -r _; return 0; }
+
+  printf '\n%s[#] open in reader · [d] delete one · [q] done:%s ' "$C_CYAN" "$C_RESET"
+  read -r bm </dev/tty || return 0
+  case "$bm" in
+    d|D) delete_bookmark_interactive; return 0 ;;
+    q|Q|'') return 0 ;;
+  esac
+  if [[ "$bm" =~ ^[0-9]+$ ]] && [[ "$bm" -ge 1 ]] && [[ "$bm" -le "$n" ]]; then
+    local ts url title
+    IFS=$'\t' read -r ts url title <<<"${rows[$((bm-1))]}"
+    reader_view_url "$url" "$title"
+  fi
+}
+
+list_history_ui() {
+  tearch_init_colors
+  draw_banner
+  printf '%sHistory%s\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
+  local histfile
+  histfile="$(tearch_mktemp histview)"
+  tail -n 200 "$TEARCH_HISTORY" >"$histfile"
+
+  local -a entries=()
+  local line n=0 idx
+  while IFS= read -r line; do
+    [[ "$line" =~ ^# ]] && continue
+    [[ -z "$line" ]] && continue
+    entries+=("$line")
+    ((n++))
+    local ts query url title
+    IFS=$'\t' read -r ts query url title <<<"$line"
+    printf '%s%3d.%s %s  %s\n' "$C_GREEN" "$n" "$C_RESET" "$C_DIM$ts$C_RESET" "$query"
+    printf '    %s%s%s\n' "$C_WHITE" "${title:-}" "$C_RESET"
+    printf '    %s%s%s\n\n' "$C_DIM" "$url" "$C_RESET"
+  done <"$histfile"
+
+  [[ "$n" -eq 0 ]] && { printf '\n%sPress Enter…%s ' "$C_DIM" "$C_RESET"; read -r _; return 0; }
+  printf '\n%s[#] open URL in reader (needs http URL) · Enter:%s ' "$C_CYAN" "$C_RESET"
+  read -r hi </dev/tty || return 0
+  [[ "$hi" =~ ^[0-9]+$ ]] || return 0
+  [[ "$hi" -ge 1 && "$hi" -le "$n" ]] || return 0
+  idx=$((hi - 1))
+  local ts query url title
+  IFS=$'\t' read -r ts query url title <<<"${entries[$idx]}"
+  if is_http_url "$url"; then
+    reader_view_url "$url" "${title:-}"
+  else
+    status_warn "No direct URL for this entry — run a new search."
+  fi
+}
+
+clear_history_confirm() {
+  tearch_init_colors
+  printf '%sClear all history? [y/N]: %s' "$C_YELLOW" "$C_RESET"
+  read -r ans
+  [[ "$ans" =~ ^[Yy]$ ]] || { status_warn "Cancelled."; return 1; }
+  printf '# timestamp\tquery\turl\ttitle\n' >"$TEARCH_HISTORY"
+  status_ok "History cleared."
+}
+
+delete_bookmark_interactive() {
+  tearch_init_colors
+  local items=()
+  local line
+  while IFS= read -r line; do
+    [[ "$line" =~ ^# ]] && continue
+    [[ -z "$line" ]] && continue
+    items+=("$line")
+  done <"$TEARCH_BOOKMARKS"
+  [[ "${#items[@]}" -eq 0 ]] && { status_warn "No bookmarks."; return 1; }
+
+  local disp=()
+  local i rec
+  for i in "${!items[@]}"; do
+    IFS=$'\t' read -r ts url title <<<"${items[$i]}"
+    disp+=("$((i+1))	${title:-$url}	$url")
+  done
+
+  printf '%sDelete bookmark — pick entry:%s\n' "$C_CYAN" "$C_RESET"
+  local pick
+  pick=$(menu_select_plain "bookmark-del" "${disp[@]}") || return 1
+  [[ -z "$pick" ]] && return 1
+  local idx="${pick%%	*}"
+  [[ "$idx" =~ ^[0-9]+$ ]] || return 1
+  ((idx--))
+  local newfile
+  newfile="$(tearch_mktemp bookmarks_new)"
+  printf '# timestamp\turl\ttitle\n' >"$newfile"
+  for i in "${!items[@]}"; do
+    [[ "$i" -eq "$idx" ]] && continue
+    printf '%s\n' "${items[$i]}" >>"$newfile"
+  done
+  mv -f -- "$newfile" "$TEARCH_BOOKMARKS"
+  status_ok "Bookmark removed."
+}
+
+# ------------------------------------------------------------------------------
+# Search: fetch & parse DuckDuckGo HTML (no API key)
+# ------------------------------------------------------------------------------
+fetch_search_html() {
+  local query="$1"
+  local errfile out
+  errfile="$(tearch_mktemp curl_err)"
+  out="$(tearch_mktemp ddg_html)"
+
+  if ! $HAVE_CURL; then
+    status_err "curl is required for search."
+    return 1
+  fi
+
+  loading_msg "Searching…"
+  # DuckDuckGo HTML — GET first; POST matches the site form if GET returns no result rows.
+  if ! curl -fsSL --compressed \
+      -A "$USER_AGENT" \
+      -H "Accept-Language: en-US,en;q=0.9" \
+      -e "https://html.duckduckgo.com/" \
+      -o "$out" \
+      --stderr "$errfile" \
+      -G "https://html.duckduckgo.com/html/" \
+      --data-urlencode "q=$query"; then
+    clear_loading
+    status_err "Search request failed: $(cat "$errfile" 2>/dev/null | head -c 200)"
+    return 1
+  fi
+
+  if [[ ! -s "$out" ]] || ! grep -qF 'class="result__a"' "$out" 2>/dev/null; then
+    loading_msg "Retrying search (POST)…"
+    if ! curl -fsSL --compressed \
+        -A "$USER_AGENT" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -H "Content-Type: application/x-www-form-urlencoded" \
+        -e "https://html.duckduckgo.com/" \
+        -X POST "https://html.duckduckgo.com/html/" \
+        --data-urlencode "q=$query" \
+        -o "$out" \
+        --stderr "$errfile"; then
+      clear_loading
+      status_err "Search request failed: $(cat "$errfile" 2>/dev/null | head -c 200)"
+      return 1
+    fi
+  fi
+  clear_loading
+
+  if [[ ! -s "$out" ]]; then
+    status_warn "Empty response from search provider."
+    return 1
+  fi
+
+  printf '%s' "$out"
+}
+
+# Parse DDG HTML into title<TAB>url<TAB>snippet (grep full result__a lines — portable)
+parse_search_results() {
+  local htmlfile="$1"
+  local limit="$2"
+  local query="$3"
+  local tmp liteout row url title sn count liteflat urllist u
+
+  tmp="$(tearch_mktemp parsed)"
+  : >"$tmp"
+  count=0
+
+  while IFS= read -r row; do
+    [[ "$count" -ge "$limit" ]] && break
+    [[ "$row" != *result__a* ]] && continue
+    url="$(printf '%s' "$row" | sed -n 's/.*href="\([^"]*\)".*/\1/p' | head -1)"
+    [[ -z "$url" ]] && continue
+    title="$(printf '%s' "$row" | sed -n 's/.*class="result__a"[^>]*>\([^<]*\)<\/a>.*/\1/p')"
+    title="${title//&amp;/&}"
+    title="${title//&quot;/\"}"
+    title="${title//&#39;/\'}"
+    title="${title//&nbsp;/ }"
+    printf '%s\t%s\t%s\n' "$title" "$url" "" >>"$tmp"
+    count=$((count + 1))
+  done < <(grep -aF 'class="result__a"' "$htmlfile" 2>/dev/null || true)
+
+  if [[ ! -s "$tmp" ]]; then
+    status_warn "Primary parse found no results; trying lite endpoint…"
+    liteout="$(tearch_mktemp lite)"
+    if curl -fsSL --compressed -A "$USER_AGENT" -o "$liteout" \
+        -G "https://lite.duckduckgo.com/lite/" \
+        --data-urlencode "q=$query" 2>/dev/null && [[ -s "$liteout" ]]; then
+      liteflat="$(tearch_mktemp liteflat)"
+      tr '\n' ' ' <"$liteout" | sed 's/</\n</g' >"$liteflat"
+      count=0
+      while IFS= read -r row && [[ "$count" -lt "$limit" ]]; do
+        [[ "$row" != *href=\"http* ]] && continue
+        url="$(printf '%s' "$row" | sed -n 's/.*href="\([^"]*\)".*/\1/p' | head -1)"
+        [[ -z "$url" || "$url" == *duckduckgo.com* ]] && continue
+        title="$(printf '%s' "$row" | sed -n 's/.*>\([^<]*\)<\/a>.*/\1/p' | head -1)"
+        printf '%s\t%s\t%s\n' "${title:-$url}" "$url" "" >>"$tmp"
+        count=$((count + 1))
+      done <"$liteflat"
+      if [[ ! -s "$tmp" ]]; then
+        local urllist u
+        urllist="$(tearch_mktemp urllist)"
+        grep -oE 'href="https?://[^"]+"' "$liteout" | sed 's/^href="//;s/"$//' | grep -vi duckduckgo | head -n "$limit" >"$urllist"
+        while IFS= read -r u; do
+          [[ -z "$u" ]] && continue
+          printf '%s\t%s\t%s\n' "$u" "$u" ""
+        done <"$urllist" >>"$tmp"
+      fi
+    fi
+  fi
+
+  printf '%s' "$tmp"
+}
+
+# ------------------------------------------------------------------------------
+# Menu selection: fzf or numbered bash menu
+# ------------------------------------------------------------------------------
+menu_select() {
+  local ctx="$1"
+  shift
+  local -a choices=( "$@" )
+  [[ "${#choices[@]}" -eq 0 ]] && return 1
+
+  if $USE_FZF && $HAVE_FZF; then
+    local picked
+    picked=$(printf '%s\n' "${choices[@]}" | fzf --height "${FZF_HEIGHT:-40%}" \
+      --layout=reverse \
+      --border=rounded \
+      --prompt="${ctx}> " \
+      --ansi) || return 1
+    printf '%s\n' "$picked"
+    return 0
+  fi
+
+  local i c
+  printf '\n'
+  for i in "${!choices[@]}"; do
+    c=$((i+1))
+    printf '%3d) %s\n' "$c" "${choices[$i]}"
+  done
+  shortcuts_bar
+  printf '%sEnter number · / search · h history · ? help · b back · q quit: %s' "$C_CYAN" "$C_RESET"
+  read -r pick </dev/tty || return 1
+
+  case "$pick" in
+    /) TEARCH_MENU_SPECIAL=search; return 2 ;;
+    h|H) TEARCH_MENU_SPECIAL=history; return 2 ;;
+    '?' ) TEARCH_MENU_SPECIAL=help; return 2 ;;
+    ''|[Bb]|$'\e') return 1 ;;
+    [qQ]) exit 0 ;;
+    *[!0-9]*) status_warn "Invalid choice."; return 1 ;;
+  esac
+  if [[ "$pick" =~ ^[0-9]+$ ]] && [[ "$pick" -ge 1 ]] && [[ "$pick" -le "${#choices[@]}" ]]; then
+    printf '%s\n' "${choices[$((pick-1))]}"
+    return 0
+  fi
+  return 1
+}
+
+# Simple picker (no global shortcuts) — used by bookmark delete etc.
+menu_select_plain() {
+  local ctx="$1"
+  shift
+  local -a choices=( "$@" )
+  [[ "${#choices[@]}" -eq 0 ]] && return 1
+
+  if $USE_FZF && $HAVE_FZF; then
+    local picked
+    picked=$(printf '%s\n' "${choices[@]}" | fzf --height "${FZF_HEIGHT:-35%}" \
+      --layout=reverse --border=rounded --prompt="${ctx}> " --ansi) || return 1
+    printf '%s\n' "$picked"
+    return 0
+  fi
+
+  local i c
+  printf '\n'
+  for i in "${!choices[@]}"; do
+    c=$((i+1))
+    printf '%3d) %s\n' "$c" "${choices[$i]}"
+  done
+  printf '%sEnter number · [b] cancel:%s ' "$C_CYAN" "$C_RESET"
+  read -r pick </dev/tty || return 1
+  case "$pick" in
+    ''|[Bb]|$'\e') return 1 ;;
+    [qQ]) exit 0 ;;
+    *[!0-9]*) status_warn "Invalid choice."; return 1 ;;
+  esac
+  if [[ "$pick" =~ ^[0-9]+$ ]] && [[ "$pick" -ge 1 ]] && [[ "$pick" -le "${#choices[@]}" ]]; then
+    printf '%s\n' "${choices[$((pick-1))]}"
+    return 0
+  fi
+  return 1
+}
+
+TEARCH_MENU_SPECIAL=""
+
+pick_search_result() {
+  local -a disp=( "$@" )
+  TEARCH_MENU_SPECIAL=""
+  [[ "${#disp[@]}" -eq 0 ]] && return 1
+
+  if $USE_FZF && $HAVE_FZF; then
+    local out key sel
+    out=$(printf '%s\n' "${disp[@]}" | fzf \
+      --expect=/,h,H,\?,q,Q,b,B \
+      --height "${FZF_HEIGHT:-45%}" \
+      --layout=reverse \
+      --border=rounded \
+      --prompt="results> " \
+      --header="Enter: open · / search · h history · ? help · b back · q quit" \
+      --ansi) || return 1
+    local -a _lines=()
+    mapfile -t _lines <<< "$out"
+    key="${_lines[0]:-}"
+    if [[ "${#_lines[@]}" -gt 1 ]]; then
+      sel=$(printf '%s\n' "${_lines[@]:1}")
+    else
+      sel=""
+    fi
+    if [[ -z "$key" && "${#_lines[@]}" -eq 1 && -n "${_lines[0]}" ]]; then
+      sel="${_lines[0]}"
+    fi
+    if [[ -n "$key" ]]; then
+      case "$key" in
+        /) TEARCH_MENU_SPECIAL=search; return 2 ;;
+        h|H) TEARCH_MENU_SPECIAL=history; return 2 ;;
+        '?') TEARCH_MENU_SPECIAL=help; return 2 ;;
+        q|Q) exit 0 ;;
+        b|B) return 1 ;;
+      esac
+    fi
+    [[ -z "$sel" ]] && return 1
+    printf '%s\n' "$sel"
+    return 0
+  fi
+
+  menu_select "result" "${disp[@]}"
+}
+
+results_menu_loop() {
+  local -a titles urls sns
+  local line n
+  titles=() urls=() sns=()
+  while IFS=$'\t' read -r title url sn; do
+    [[ -z "$url" ]] && continue
+    titles+=("$title")
+    urls+=("$url")
+    sns+=("$sn")
+  done <"$1"
+
+  if [[ "${#urls[@]}" -eq 0 ]]; then
+    status_warn "No results. Try a different query or check your connection."
+    return 1
+  fi
+
+  local disp=()
+  local i norm_url norm_title
+  for i in "${!urls[@]}"; do
+    norm_url="$(normalize_result_url "${urls[$i]}")"
+    norm_title="$(printf '%s' "${titles[$i]}" | sed 's/<[^>]*>//g;s/&amp;/\&/g;s/&quot;/\"/g;s/&#39;/'"'"'/g')"
+    urls[$i]="$norm_url"
+    titles[$i]="$norm_title"
+    disp+=("$((i+1))	${norm_title:-Untitled}	${norm_url}
+${sns[$i]}")
+  done
+
+  while true; do
+    tearch_init_colors
+    printf '\n%s%sSearch results%s\n' "$C_BOLD$C_CYAN" "" "$C_RESET"
+    shortcuts_bar
+    local ri
+    for ri in "${!urls[@]}"; do
+      printf '\n%s┌── Result %2d ─────────────────────────────────%s\n' "$C_GREEN" "$((ri + 1))" "$C_RESET"
+      printf '%s%s%s\n' "$C_BOLD" "${titles[$ri]:-Untitled}" "$C_RESET"
+      printf '%s%s%s\n' "$C_DIM" "${urls[$ri]}" "$C_RESET"
+      [[ -n "${sns[$ri]}" ]] && printf '%s%s%s\n' "$C_DIM" "${sns[$ri]}" "$C_RESET"
+      printf '%s└%s%s\n' "$C_GREEN" "$(printf '%*s' "$(($(term_width)-4))" '' | tr ' ' '─')" "$C_RESET"
+    done
+    printf '\n%sPick a result (fzf or menu below)%s\n' "$C_CYAN" "$C_RESET"
+
+    local picked sel_idx pr
+    TEARCH_MENU_SPECIAL=""
+    picked=$(pick_search_result "${disp[@]}")
+    pr=$?
+    case "$pr" in
+      1) return 1 ;;
+      2)
+        case "$TEARCH_MENU_SPECIAL" in
+          search) interactive_search_flow; continue ;;
+          history) list_history_ui; continue ;;
+          help) show_help_screen; continue ;;
+        esac
+        continue
+        ;;
+    esac
+    [[ -z "$picked" ]] && continue
+
+    sel_idx="${picked%%	*}"
+    [[ "$sel_idx" =~ ^[0-9]+$ ]] || sel_idx="$(printf '%s' "$picked" | sed -n 's/^\([0-9]*\).*/\1/p')"
+    [[ "$sel_idx" =~ ^[0-9]+$ ]] || { status_warn "Could not parse selection."; continue; }
+    sel_idx=$((sel_idx - 1))
+    [[ "$sel_idx" -lt 0 || "$sel_idx" -ge "${#urls[@]}" ]] && continue
+
+    local the_url="${urls[$sel_idx]}"
+    local the_title="${titles[$sel_idx]}"
+
+    action_loop "$the_url" "$the_title" "${2:-}"
+  done
+}
+
+# ------------------------------------------------------------------------------
+# Page fetch → readable text & links
+# ------------------------------------------------------------------------------
+html_to_text() {
+  local htmlfile="$1"
+  local out="$2"
+  local reader="$DEFAULT_READER"
+
+  if [[ "$reader" == "lynx" ]] && $HAVE_LYNX; then
+    LYNX_CFG=/dev/null lynx -stdin -dump -nolist -display_charset=utf-8 <"$htmlfile" >"$out" 2>/dev/null && return 0
+  fi
+  if [[ "$reader" == "w3m" ]] && $HAVE_W3M; then
+    w3m -dump -T text/html -cols "$(term_width)" <"$htmlfile" >"$out" 2>/dev/null && return 0
+  fi
+  if $HAVE_LYNX; then
+    LYNX_CFG=/dev/null lynx -stdin -dump -nolist -display_charset=utf-8 <"$htmlfile" >"$out" 2>/dev/null && return 0
+  fi
+  if $HAVE_W3M; then
+    w3m -dump -T text/html -cols "$(term_width)" <"$htmlfile" >"$out" 2>/dev/null && return 0
+  fi
+  if $HAVE_PANDOC; then
+    pandoc -f html -t plain --wrap=preserve "$htmlfile" -o "$out" 2>/dev/null && return 0
+  fi
+
+  # Fallback: strip tags crudely
+  sed 's/<[^>]*>/ /g;s/&nbsp;/ /g;s/&amp;/\&/g;s/&lt;/</g;s/&gt;/>/g;s/&quot;/\"/g' "$htmlfile" | tr -s '[:space:]' ' ' | fold -s -w "$(($(term_width)-4))" >"$out"
+}
+
+extract_links_from_html() {
+  local htmlfile="$1"
+  local tmp
+  tmp="$(tearch_mktemp links)"
+  # http(s):// and protocol-relative //… (normalize to https://)
+  {
+    grep -oE 'href="https?://[^"]+"' "$htmlfile"
+    grep -oE 'href="//[^"]+"' "$htmlfile" | sed 's|^href="//|href="https://|'
+  } | sed 's/^href="//;s/"$//' | \
+    grep -viE 'duckduckgo\.com|duck\.co|\.css($|\?)' | sort -u | head -n 80 >"$tmp"
+  printf '%s' "$tmp"
+}
+
+fetch_page() {
+  local url="$1"
+  local out="$2"
+  if ! $HAVE_CURL; then
+    status_err "curl is required to fetch pages."
+    return 1
+  fi
+  loading_msg "Fetching page…"
+  if ! curl -fsSL --compressed -A "$USER_AGENT" -L -o "$out" --stderr "$(tearch_mktemp ce)" "$url"; then
+    clear_loading
+    status_err "Failed to fetch: $url"
+    return 1
+  fi
+  clear_loading
+  return 0
+}
+
+page_title_from_html() {
+  local htmlfile="$1"
+  local t
+  t="$(grep -oiE '<title[^>]*>[^<]+</title>' "$htmlfile" | head -1 | sed 's/<[^>]*>//g;s/^[[:space:]]*//;s/[[:space:]]*$//')"
+  printf '%s' "$t"
+}
+
+# less(1) steals many keys (d/u scroll half-screen, etc.) — never use those letters for actions *inside* the pager.
+pager_notice_less() {
+  printf '%s%s%s\n' "$C_YELLOW" \
+    "Opening pager: q exits · Space/PgDn scroll · inside less, d/u scroll half a page (not download)." \
+    "$C_RESET" >&2
+}
+
+# Terminal pipeline has no JS engine — SPAs/widgets won’t work until you open a real browser ([O]).
+reader_notice_no_js() {
+  printf '%s%s%s\n' "$C_DIM" \
+    "Note: JavaScript does not run here (HTML→text only). For interactive pages use [O] — open in your system browser." \
+    "$C_RESET" >&2
+}
+
+reader_links_preview() {
+  local -a arr=( "$@" )
+  local n="${#arr[@]}"
+  local i max_show=12
+  [[ "$n" -eq 0 ]] && return 0
+  printf '\n%sExtracted links%s (%d)%s\n' "$C_BOLD$C_GREEN" "$C_RESET" "$n" "$C_RESET"
+  local end=$(( n > max_show ? max_show : n ))
+  for ((i=0; i<end; i++)); do
+    local short="${arr[$i]}"
+    [[ "${#short}" -gt 72 ]] && short="${short:0:69}..."
+    printf '  %s%2d.%s %s\n' "$C_DIM" "$((i+1))" "$C_RESET" "$short"
+  done
+  (( n > max_show )) && printf '%s  … and %d more (pick with [k] or [o])%s\n' "$C_DIM" "$((n-max_show))" "$C_RESET"
+}
+
+reader_actions_panel() {
+  tearch_init_colors
+  printf '\n%s╭─ Page actions (pager closed — keys work here) ─────────────────────╮%s\n' "$C_CYAN" "$C_RESET"
+  printf '%s│%s [w] Download %spage%s   [k] Link→%sDL%s   [o] Link→%sreader%s   [O] %sBrowser (JS OK)%s %s│%s\n' \
+    "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_BLUE" "$C_RESET" "$C_MAGENTA" "$C_RESET" "$C_CYAN" "$C_RESET"
+  printf '%s│%s [c] Copy · [s] Bookmark · [/] Search · [h] History · [b] Back · [q] Quit · [?] Help · Enter=pick link%s│%s\n' \
+    "$C_CYAN" "$C_DIM" "$C_CYAN" "$C_RESET"
+  printf '%s╰────────────────────────────────────────────────────────────────────────╯%s\n\n' "$C_CYAN" "$C_RESET"
+}
+
+# mode: download | open
+pick_link_interactive() {
+  local mode="$1"
+  shift
+  local -a plinks=( "$@" )
+  [[ "${#plinks[@]}" -eq 0 ]] && { status_warn "No links were extracted from this page."; return 1; }
+
+  local disp=() i sel idx nu tgt
+  for i in "${!plinks[@]}"; do
+    disp+=("$((i+1))	${plinks[$i]}")
+  done
+
+  if $USE_FZF && $HAVE_FZF; then
+    local hdr
+    [[ "$mode" == download ]] && hdr="Enter: download selected URL · Esc: cancel"
+    [[ "$mode" == open ]] && hdr="Enter: open in terminal reader (no JS) · Esc: cancel"
+    sel=$(printf '%s\n' "${disp[@]}" | fzf --height 45% --layout=reverse \
+      --border=rounded \
+      --prompt="${mode}> " \
+      --header="$hdr") || return 1
+  else
+    printf '%sPick link #(1-%s) · [0] cancel:%s ' "$C_CYAN" "${#plinks[@]}" "$C_RESET"
+    read -r nu </dev/tty || return 1
+    [[ "$nu" == "0" ]] && return 1
+    [[ "$nu" =~ ^[0-9]+$ ]] || return 1
+    ((nu >= 1 && nu <= ${#plinks[@]})) || return 1
+    sel="${disp[$((nu - 1))]}"
+  fi
+
+  idx="${sel%%	*}"
+  [[ "$idx" =~ ^[0-9]+$ ]] || idx=""
+  [[ -z "$idx" ]] && return 1
+  tgt="${plinks[$((idx - 1))]}"
+  tgt="$(normalize_result_url "$tgt")"
+
+  if [[ "$mode" == download ]]; then
+    download_url_prompt "$tgt"
+  else
+    reader_view_url "$tgt" ""
+  fi
+}
+
+reader_view_url() {
+  local url="$1"
+  local title_hint="$2"
+
+  is_http_url "$url" || { status_err "Invalid URL."; return 1; }
+
+  local html txt linksfile ptitle
+  html="$(tearch_mktemp page.html)"
+  txt="$(tearch_mktemp page.txt)"
+
+  fetch_page "$url" "$html" || return 1
+  ptitle="$(page_title_from_html "$html")"
+  [[ -z "$ptitle" ]] && ptitle="$title_hint"
+
+  html_to_text "$html" "$txt"
+  linksfile="$(extract_links_from_html "$html")"
+
+  append_visit "$url" "$ptitle"
+
+  local -a link_lines=()
+  mapfile -t link_lines <"$linksfile"
+
+  browse_stack_push "$url" "$ptitle"
+
+  while true; do
+    tearch_init_colors
+    tearch_clear_screen
+    printf '%s%s%s\n' "$C_BOLD$C_CYAN" "$ptitle" "$C_RESET"
+    printf '%s%s%s\n\n' "$C_DIM" "$url" "$C_RESET"
+    reader_notice_no_js
+
+    pager_notice_less
+    if $HAVE_LESS; then
+      # -X keeps output on screen; bottom prompt reminds that q exits (less binds d/u itself).
+      env LESS="-R -X ${LESS:-}" less -Ps"[q] quit reader · " "$txt"
+    else
+      printf '%s\n' "$(cat "$txt")" | head -n 500
+      printf '\n%sPress Enter…%s ' "$C_DIM" "$C_RESET"
+      read -r _
+    fi
+
+    reader_links_preview "${link_lines[@]}"
+    reader_actions_panel
+
+    local key=""
+    printf '%sChoice (w/k/o/c/s/…): %s' "$C_CYAN" "$C_RESET"
+    IFS= read -rsn1 key </dev/tty 2>/dev/null || read -r key </dev/tty || key=b
+
+    case "$key" in
+      b|B|$'\e')
+        browse_stack_pop
+        return 0
+        ;;
+      q|Q) exit 0 ;;
+      w|W)
+        download_url_prompt "$(normalize_result_url "$url")"
+        ;;
+      k|K)
+        pick_link_interactive download "${link_lines[@]}"
+        ;;
+      o|$'\n'|$'\r')
+        pick_link_interactive open "${link_lines[@]}"
+        ;;
+      O)
+        if $HAVE_XDG_OPEN; then
+          "$OPEN_BROWSER_CMD" "$(normalize_result_url "$url")" 2>/dev/null || status_err "Could not open browser."
+        else
+          status_warn "No browser launcher — install xdg-utils or set OPEN_BROWSER_CMD."
+        fi
+        ;;
+      c)
+        if clipboard_copy "$url"; then status_ok "Copied URL."; else status_warn "No clipboard tool."; fi
+        ;;
+      s)
+        append_bookmark "$url" "$ptitle"
+        status_ok "Bookmarked."
+        ;;
+      /)
+        interactive_search_flow
+        ;;
+      h|H)
+        list_history_ui
+        ;;
+      '?')
+        printf '%s%s%s\n' "$C_DIM" \
+          "Reader: no JavaScript in-terminal — use [O] for your real browser. [w] download page · [k] download link · [o]/Enter pick link in reader. In less: d/u scroll." \
+          "$C_RESET" >&2
+        ;;
+      *)
+        status_warn "Unknown key — use [w/k/o/c/s…] or [?] ([b] back)."
+        ;;
+    esac
+  done
+}
+
+browse_stack_push() {
+  BROWSE_STACK_IDX=$((BROWSE_STACK_IDX+1))
+  BROWSE_URL_STACK+=("$1")
+  BROWSE_TITLE_STACK+=("$2")
+}
+
+browse_stack_pop() {
+  [[ "$BROWSE_STACK_IDX" -ge 0 ]] && BROWSE_STACK_IDX=$((BROWSE_STACK_IDX-1))
+}
+
+# ------------------------------------------------------------------------------
+# Download
+# ------------------------------------------------------------------------------
+download_url_prompt() {
+  local url="$1"
+  is_http_url "$url" || { status_err "Invalid URL."; return 1; }
+
+  local dest_dir="$TEARCH_DOWNLOAD_DIR"
+  [[ -d "$dest_dir" ]] || mkdir -p -- "$dest_dir" || { status_err "Cannot create download dir."; return 1; }
+
+  printf '%sDownload to [%s]: %s' "$C_CYAN" "$dest_dir" "$C_RESET"
+  read -r maybe_dir </dev/tty
+  [[ -n "$maybe_dir" ]] && dest_dir="${maybe_dir/#\~/$HOME}"
+
+  [[ -d "$dest_dir" ]] || mkdir -p -- "$dest_dir" || { status_err "Invalid folder."; return 1; }
+
+  local fname
+  fname="$(printf '%s' "$url" | sed 's|.*/||;s|[?#].*||')"
+  [[ -z "$fname" || "$fname" == */* ]] && fname="download.bin"
+
+  local outpath="$dest_dir/$fname"
+  if [[ -e "$outpath" ]]; then
+    printf '%sFile exists. Overwrite? [y/N]: %s' "$C_YELLOW" "$C_RESET"
+    read -r ovr
+    [[ "$ovr" =~ ^[Yy]$ ]] || { status_warn "Skipped."; return 1; }
+  fi
+
+  loading_msg "Downloading…"
+  if $HAVE_WGET; then
+    wget -q -O "$outpath" "$url" && { clear_loading; status_ok "Saved: $outpath"; return 0; }
+  fi
+  if $HAVE_CURL; then
+    curl -fSL --compressed -A "$USER_AGENT" -L -o "$outpath" "$url" && { clear_loading; status_ok "Saved: $outpath"; return 0; }
+  fi
+  clear_loading
+  status_err "Download failed (need wget or curl)."
+  return 1
+}
+
+# ------------------------------------------------------------------------------
+# Result action loop
+# ------------------------------------------------------------------------------
+action_loop() {
+  local url="$1" title="$2" query="$3"
+
+  is_http_url "$(normalize_result_url "$url")" || url="$(normalize_result_url "$url")"
+  url="$(normalize_result_url "$url")"
+
+  while true; do
+    tearch_init_colors
+    printf '\n%s━━ %s%s%s ━━%s\n\n' "$C_CYAN" "$C_BOLD" "${title:-Untitled}" "$C_RESET$C_CYAN" "$C_RESET"
+    printf '%s%s%s\n\n' "$C_DIM" "$url" "$C_RESET"
+    printf '%s' "$C_DIM"
+    printf '[Enter/o] reader  [O] browser  [d] download URL  [c] copy  [s] bookmark  [/] search  [h] history  [b] back  [q] quit\n'
+    printf '%s' "$C_RESET"
+
+    local key
+    IFS= read -rsn1 key </dev/tty 2>/dev/null || read -r key </dev/tty
+
+    # Escape sequences → back
+    if [[ "$key" == $'\e' ]]; then
+      read -rsn2 -t 0.1 _ </dev/tty 2>/dev/null || true
+      return 0
+    fi
+
+    case "$key" in
+      ''|$'\n')
+        reader_view_url "$url" "$title"
+        ;;
+      o)
+        reader_view_url "$url" "$title"
+        ;;
+      O)
+        if $HAVE_XDG_OPEN; then
+          "$OPEN_BROWSER_CMD" "$url" 2>/dev/null || status_err "Could not open browser."
+        else
+          status_warn "No xdg-open/open — set OPEN_BROWSER_CMD or install xdg-utils."
+        fi
+        ;;
+      d)
+        download_url_prompt "$url"
+        ;;
+      c)
+        if clipboard_copy "$url"; then status_ok "Copied URL."; else status_warn "No clipboard tool found."; fi
+        ;;
+      s)
+        append_bookmark "$url" "${title:-$url}"
+        status_ok "Saved to bookmarks."
+        ;;
+      /)
+        interactive_search_flow
+        return 0
+        ;;
+      h|H)
+        list_history_ui
+        ;;
+      b|B)
+        return 0
+        ;;
+      q|Q)
+        exit 0
+        ;;
+      '?')
+        show_help_screen
+        ;;
+      *)
+        ;;
+    esac
+  done
+}
+
+show_help_screen() {
+  tearch_init_colors
+  tearch_clear_screen
+  draw_banner
+  printf '%sKeyboard shortcuts%s\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
+  cat <<'HELP'
+Navigation
+  ↑/↓ or numbers    Move selection (menus)
+  Enter             Confirm / open reader for result
+  Esc or b          Back
+  q                 Quit
+
+Search & browse (result card — before reader)
+  /                 New search
+  o                 Open in terminal reader (links followable)
+  O                 Open in system browser
+  d                 Download this result URL
+  c                 Copy URL
+  s                 Save bookmark
+
+Inside terminal reader (after text pager)
+  q                 Quit pager first — then use keys below
+  w                 Download this page URL (avoid using d; less uses d to scroll)
+  k                 Pick a link from the page to download
+  o or Enter        Pick a link to open in the terminal reader (still no JS)
+  O                 Open this page in your system browser (JavaScript runs there)
+  No JS in-terminal: Tearch only renders HTML to text — apps/SPAs need [O]
+
+Lists
+  h                 History
+  ?                 This help
+
+Global
+  Results use fzf when available; otherwise numbered menus.
+HELP
+  printf '\n%sPress Enter…%s ' "$C_DIM" "$C_RESET"
+  read -r _
+}
+
+interactive_search_flow() {
+  while true; do
+    printf '\n%sSearch query (empty = exit): %s' "$C_CYAN" "$C_RESET"
+    read -r q </dev/tty || return 1
+    [[ -z "${q// /}" ]] && return 0
+    run_search "$q" || status_warn "Search failed — try again."
+  done
+}
+
+run_search() {
+  local query="$1"
+  local htmlfile parsed path
+
+  htmlfile="$(fetch_search_html "$query")" || return 1
+  path="$(parse_search_results "$htmlfile" "$RESULTS_LIMIT" "$query")"
+  append_history "$query" "-" "[search] ${query}"
+
+  results_menu_loop "$path" "$query"
+}
+
+# ------------------------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------------------------
+print_version() {
+  printf 'Tearch %s — terminal-native web search\n' "$TEARCH_VERSION"
+  printf 'Written and developed by Rose Development Technology Studio\n'
+}
+
+print_help() {
+  cat <<EOF
+Tearch — terminal-native web search and browsing engine
+Written and developed by Rose Development Technology Studio
+
+Usage:
+  tearch [options] [query]
+
+Options:
+  --help            Show this help
+  --version         Show version
+  --bookmarks       List bookmarks
+  --history         Show history
+  --clear-history   Clear history (with confirmation)
+  --config          Show config path; optionally open in \$EDITOR
+  --delete-bookmark Interactive bookmark delete
+
+Environment:
+  EDITOR            Used with --config when set
+
+Keyboard (interactive):
+  See README or press ? in-app.
+
+EOF
+}
+
+open_config_hint() {
+  printf 'Config: %s\n' "$TEARCH_CONFIG"
+  if [[ -n "${EDITOR:-}" ]] && [[ -t 0 ]]; then
+    printf 'Open in \$EDITOR? [y/N]: '
+    read -r y
+    [[ "$y" =~ ^[Yy]$ ]] && "$EDITOR" "$TEARCH_CONFIG"
+  fi
+}
+
+main() {
+  load_config
+  ensure_data_dirs
+  detect_tools
+  tearch_init_colors
+
+  case "${1:-}" in
+    --help|-h) print_help; exit 0 ;;
+    --version|-V) print_version; exit 0 ;;
+    --bookmarks) list_bookmarks_ui; exit 0 ;;
+    --history) list_history_ui; exit 0 ;;
+    --clear-history) clear_history_confirm; exit 0 ;;
+    --config) open_config_hint; exit 0 ;;
+    --delete-bookmark) delete_bookmark_interactive; exit 0 ;;
+  esac
+
+  local query=""
+  if [[ -n "${1:-}" ]]; then
+    query="$*"
+  fi
+
+  if [[ -z "$query" ]]; then
+    draw_banner
+    interactive_search_flow
+  else
+    draw_banner
+    run_search "$query"
+  fi
+}
+
+main "$@"
